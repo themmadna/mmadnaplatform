@@ -3,6 +3,7 @@ import sys
 import time
 import re
 import hashlib
+from urllib.parse import urlparse
 import subprocess
 import argparse
 from typing import Optional
@@ -49,6 +50,20 @@ stats_summary = {
 # fetch_ufcstats(), so one solve per run clears the whole session. Header/UA tweaks and
 # cloudscraper do NOT work; this is the only viable lightweight path.
 UFCSTATS_BASE = "http://ufcstats.com"
+def canon_ufcstats_url(href):
+    """Canonicalise a ufcstats link to the form every stored URL uses: http://ufcstats.com/<path>.
+    Since 2026-12 the site serves from https://www.ufcstats.com and emits RELATIVE hrefs
+    (/fighter-details/...). Stored event_url/fight_url values (and every fight_url join) use the
+    old absolute http form, so scraped hrefs must be mapped back or existence checks miss and
+    rows get duplicated. Returns None for an empty href."""
+    if not href:
+        return None
+    u = urlparse(href.strip())
+    path = u.path or "/"
+    if u.query:
+        path += "?" + u.query
+    return UFCSTATS_BASE + path
+
 _CHALLENGE_MARKERS = ("Checking your browser", "This site requires JavaScript")
 _CHALLENGE_MAX_ITERS = 50_000_000  # ~difficulty 6; guards against a runaway loop
 
@@ -65,11 +80,14 @@ def _solve_ufcstats_challenge(html):
     """Parse nonce + difficulty from the challenge page and return (nonce, n) solving the
     SHA-256 proof-of-work, or None if the page can't be parsed (challenge layout changed)."""
     m_nonce = re.search(r'nonce\s*=\s*"([0-9a-fA-F]+)"', html)
-    m_diff  = re.search(r'new Array\((\d+)\+1\)\.join\(', html)
-    if not m_nonce or not m_diff:
+    # Difficulty has appeared in two forms: `new Array(D+1).join('0')` (2026-05) and
+    # `target="00"` (seen 2026-12-05, gunicorn origin). Accept either.
+    m_diff   = re.search(r'new Array\((\d+)\+1\)\.join\(', html)
+    m_target = re.search(r'target\s*=\s*"(0+)"', html)
+    if not m_nonce or not (m_diff or m_target):
         return None
     nonce = m_nonce.group(1)
-    difficulty = int(m_diff.group(1))
+    difficulty = int(m_diff.group(1)) if m_diff else len(m_target.group(1))
     target = "0" * difficulty
     for n in range(_CHALLENGE_MAX_ITERS):
         if hashlib.sha256(f"{nonce}:{n}".encode()).hexdigest()[:difficulty] == target:
@@ -92,7 +110,12 @@ def fetch_ufcstats(url, timeout=20):
     nonce, n = solved
     print(f"   🔓 Solved ufcstats proof-of-work (n={n}); retrying {url}")
     try:
-        _ufc_session.post(f"{UFCSTATS_BASE}/__c",
+        # POST to the origin that actually served the challenge (res.url, after redirects).
+        # Since 2026-12 ufcstats 301s http://ufcstats.com -> https://www.ufcstats.com, and a
+        # POST to the old http origin gets 301'd into a GET, so the solution never lands.
+        # The _fmc clearance cookie is also Secure + host-only, so it must be set on that host.
+        origin = "{0.scheme}://{0.netloc}".format(urlparse(res.url))
+        _ufc_session.post(f"{origin}/__c",
                           data={"nonce": nonce, "n": n}, timeout=timeout)
     except Exception as e:
         print(f"   ⚠️  ufcstats challenge POST failed: {e}")
@@ -286,15 +309,30 @@ def parse_fight_meta_details(fight_url):
         print(f"⚠️  parse_fight_meta_details failed for {fight_url}: {e}")
         return None
 
+def _iter_round_rows(table):
+    """Yield (round_num, tds) for each per-round data row of a ufcstats js-fight-table.
+    Layout-agnostic: walks every <tr> in document order, taking the round number from a
+    "Round N" header row and pairing it with the next row that has <td>s.
+      - old layout (to 2026-11): one <tbody> holding <thead>Round N</thead><tr>data</tr> pairs
+      - new layout (2026-12):    <tbody class="..._type_head"><tr><th>Round N</th></tr></tbody>
+                                 then <tbody><tr>data</tr></tbody>, per round
+    The column header row (Fighter/KD/...) has no "Round N" text, so it's skipped."""
+    round_num = 0
+    for el in table.find_all(['thead', 'tr']):
+        is_header = el.name == 'thead' or el.find('th') is not None
+        m = _re.search(r'Round\s+(\d+)', el.get_text(" ", strip=True)) if is_header else None
+        if m:
+            round_num = int(m.group(1))
+            continue
+        if el.name == 'thead':
+            continue
+        tds = el.find_all('td')
+        if round_num and tds:
+            yield round_num, tds
+
 def parse_base_stats_table(table, event_name, fight_name):
-    tbody = table.find('tbody')
-    rows = tbody.find_all(['thead', 'tr'], recursive=False)
-    stats, round_num, i = [], 0, 0
-    while i < len(rows):
-        if rows[i].name == 'thead' and 'Round' in rows[i].text:
-            round_num += 1
-            i += 1
-            tds = rows[i].find_all('td')
+    stats = []
+    for round_num, tds in _iter_round_rows(table):
             if len(tds) == 10:
                 # Extract raw text
                 f1_raw = [td.find_all('p')[0].text.strip() for td in tds]
@@ -325,18 +363,11 @@ def parse_base_stats_table(table, event_name, fight_name):
                         "control_time": f[9],
                         "control_time_sec": time_to_seconds(f[9])
                     })
-        i += 1
     return stats
 
 def parse_zone_stats_table(table, event_name, fight_name):
-    tbody = table.find('tbody')
-    rows = tbody.find_all(['thead', 'tr'], recursive=False)
-    stats, round_num, i = [], 0, 0
-    while i < len(rows):
-        if rows[i].name == 'thead' and 'Round' in rows[i].text:
-            round_num += 1
-            i += 1
-            tds = rows[i].find_all('td')
+    stats = []
+    for round_num, tds in _iter_round_rows(table):
             if len(tds) >= 9:
                 f1 = {
                     "bout": fight_name, 
@@ -356,7 +387,6 @@ def parse_zone_stats_table(table, event_name, fight_name):
                     f1[f"{key}_landed"], f1[f"{key}_attempted"], f2[f"{key}_landed"], f2[f"{key}_attempted"] = l1, a1, l2, a2
                 
                 stats.extend([f1, f2])
-        i += 1
     return stats
 
 # --- 4. NEW: UPCOMING SCRAPERS ---
@@ -383,7 +413,7 @@ def sync_upcoming_events():
         
         tds = row.find_all('td')
         e_name = clean_bout_name(tds[0].find('a').text.strip())
-        e_url = tds[0].find('a')['href']
+        e_url = canon_ufcstats_url(tds[0].find('a')['href'])
         e_date = tds[0].find('span', class_='b-statistics__date').text.strip()
         
         try:
@@ -444,7 +474,7 @@ def sync_upcoming_fights():
             if not link_tag:
                  link_tag = cols[0].find('a')
 
-            fight_url = link_tag['href'] if link_tag else None
+            fight_url = canon_ufcstats_url(link_tag['href']) if link_tag else None
 
             f1 = clean_bout_name(fighters[0])
             f2 = clean_bout_name(fighters[1])
@@ -484,7 +514,7 @@ def sync_events():
     for row in rows:
         if not row.find('a') or row.find('img'): continue
         e_name = clean_bout_name(row.find_all('td')[0].find('a').text.strip())
-        e_url = row.find_all('td')[0].find('a')['href']
+        e_url = canon_ufcstats_url(row.find_all('td')[0].find('a')['href'])
         e_date = row.find_all('td')[0].find('span', class_='b-statistics__date').text.strip()
         iso_date = datetime.strptime(e_date, "%B %d, %Y").date().isoformat()
 
@@ -544,7 +574,7 @@ def sync_fights():
                 f1 = clean_bout_name(fighters[0])
                 f2 = clean_bout_name(fighters[1])
                 standardized_bout = f"{f1} vs {f2}"
-                fight_url = link_tag['href']
+                fight_url = canon_ufcstats_url(link_tag['href'])
 
                 # 3. Check map (exact first, then alias-aware fallback)
                 if standardized_bout in existing_map:
