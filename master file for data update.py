@@ -436,66 +436,156 @@ def sync_upcoming_events():
         stats_summary["new_events"] += 1
         found_next_event = True # Stop after inserting the one event
 
-def sync_upcoming_fights():
-    print("🔮 Phase 0.5: Syncing Upcoming Fights (Next Event Only)...")
-    
-    today = datetime.now().date().isoformat()
-    
-    # FETCH ONLY THE 1 NEAREST EVENT
+# Phase 0.5 reconcile guard: never delete more than this many bouts from one card in a
+# single run, nor more than this fraction of it. Late scratches are 1-3 bouts; anything
+# bigger is more likely a scrape/parse problem than real cancellations, so it's logged
+# and left for a human instead of wiping the card.
+MAX_CARD_REMOVALS = 4
+MAX_CARD_REMOVAL_FRACTION = 0.34
+
+def _names_match_strict(a, b):
+    """Same person, without _names_match's bare last-name fallback. Used where only ONE
+    fighter is compared (swap detection): the last-name fallback is only safe when both
+    fighters of a bout must match (Gabriel/Mairon Santos would otherwise collide)."""
+    na = _strip_suffix(_resolve_alias(_norm_name(a)))
+    nb = _strip_suffix(_resolve_alias(_norm_name(b)))
+    return na == nb or na.replace(' ', '') == nb.replace(' ', '')
+
+def _shared_fighter_count(f1, f2, db_bout):
+    if ' vs ' not in db_bout:
+        return 0
+    d1, d2 = db_bout.split(' vs ', 1)
+    return sum(1 for x in (f1, f2) if _names_match_strict(x, d1) or _names_match_strict(x, d2))
+
+def _scrape_upcoming_card(event_url):
+    """Return [{f1, f2, bout, fight_url, weight_class}] for an upcoming ufcstats event page,
+    or None if the page couldn't be read (challenge, layout change, HTTP error). None
+    must never be treated as "the card is empty" — callers skip all writes on None."""
+    res = fetch_ufcstats(event_url, timeout=15)
+    soup = BeautifulSoup(res.text, 'html.parser')
+    tbody = soup.find('tbody')
+    if not tbody:
+        return None
+    card = []
+    for row in tbody.find_all('tr', class_='b-fight-details__table-row'):
+        cols = row.find_all('td')
+        if len(cols) < 2:
+            continue
+        fighters = get_texts(cols[1])
+        if len(fighters) < 2:
+            continue
+        link_tag = cols[1].find('a') or cols[0].find('a')
+        f1, f2 = clean_bout_name(fighters[0]), clean_bout_name(fighters[1])
+        card.append({
+            'f1': f1, 'f2': f2, 'bout': f"{f1} vs {f2}",
+            'fight_url': canon_ufcstats_url(link_tag['href']) if link_tag else None,
+            'weight_class': (cols[6].get_text(strip=True) if len(cols) > 6 else None) or None,
+        })
+    return card or None
+
+def sync_upcoming_fights(dry_run=False):
+    """Phase 0.5: reconcile the next event's DB card against ufcstats.
+
+    - bouts on ufcstats not in the DB        -> inserted
+    - an opponent swap (one fighter shared)  -> DB row rewritten in place (same as the
+                                                poll-live-fights swap-resolution)
+    - DB bouts no longer on ufcstats         -> deleted, if they never started
+    Only rows with status 'upcoming' and no fight_started_at/fight_ended_at are ever
+    changed. Skips the event entirely if it has ended_at, or if the scrape fails.
+    """
+    print(f"🔮 Phase 0.5: Reconciling Upcoming Card (Next Event Only){' [DRY RUN]' if dry_run else ''}...")
+
+    today = datetime.now(timezone.utc).date().isoformat()
     events = supabase_db.table("ufc_events")\
-        .select("event_name, event_url, event_date")\
+        .select("event_name, event_url, event_date, ended_at")\
         .filter("event_date", "gte", today)\
         .order("event_date", desc=False)\
         .limit(1)\
         .execute()
-    
+
     for event in events.data:
         print(f"Processing Next Event: {event['event_name']}")
+        if event.get('ended_at'):
+            print("   ⏭️  Event already ended — card left to Phase 2.")
+            continue
 
-        # Build a set of bouts already in DB for this event (per-fight check)
-        existing = supabase_db.table("fights").select("bout").eq("event_name", event['event_name']).execute().data
-        existing_bouts = [f['bout'] for f in existing]
+        card = _scrape_upcoming_card(event['event_url'])
+        if card is None:
+            print("   ⚠️  Could not read the ufcstats card — no changes made.")
+            continue
 
-        res = fetch_ufcstats(event['event_url'], timeout=15)
-        soup = BeautifulSoup(res.text, 'html.parser')
-        tbody = soup.find('tbody')
-        if not tbody: continue
+        db_rows = supabase_db.table("fights")\
+            .select("id, bout, status, fight_url, weight_class, fight_started_at, fight_ended_at")\
+            .eq("event_name", event['event_name']).order("id").execute().data
 
-        rows = tbody.find_all('tr', class_='b-fight-details__table-row')
-        for row in rows:
-            cols = row.find_all('td')
-            if len(cols) < 2: continue
+        # 1. Match card bouts to DB rows (exact, then alias-aware both-fighter match)
+        matched_ids, new_bouts = set(), []
+        for c in card:
+            hit = next((d for d in db_rows if d['id'] not in matched_ids and
+                        (d['bout'] == c['bout'] or _bout_matches(c['f1'], c['f2'], d['bout']))), None)
+            if hit:
+                matched_ids.add(hit['id'])
+            else:
+                new_bouts.append(c)
 
-            fighters = get_texts(cols[1])
-            if len(fighters) < 2: continue
+        # Rows we're allowed to change: unmatched, still upcoming, never started
+        orphans = [d for d in db_rows if d['id'] not in matched_ids and d['status'] == 'upcoming'
+                   and not d.get('fight_started_at') and not d.get('fight_ended_at')]
 
-            # Check Col 1 for link first, then Col 0
-            link_tag = cols[1].find('a')
-            if not link_tag:
-                 link_tag = cols[0].find('a')
-
-            fight_url = canon_ufcstats_url(link_tag['href']) if link_tag else None
-
-            f1 = clean_bout_name(fighters[0])
-            f2 = clean_bout_name(fighters[1])
-            standardized_bout = f"{f1} vs {f2}"
-
-            if standardized_bout in existing_bouts or any(_bout_matches(f1, f2, b) for b in existing_bouts):
-                print(f"  ⏭️  Skipping existing: {standardized_bout}")
+        # 2. Opponent swaps: a new bout sharing exactly one fighter with exactly one orphan
+        for c in list(new_bouts):
+            cands = [d for d in orphans if _shared_fighter_count(c['f1'], c['f2'], d['bout']) == 1]
+            if len(cands) != 1:
                 continue
+            d = cands[0]
+            # The orphan must not also be claimable by another new bout (ambiguous)
+            if sum(1 for o in new_bouts if _shared_fighter_count(o['f1'], o['f2'], d['bout']) == 1) != 1:
+                continue
+            print(f"🔁 Swapped Bout: {d['bout']}  →  {c['bout']}")
+            if not dry_run:
+                supabase_db.table("fights").update({
+                    'bout': c['bout'],
+                    'fight_url': c['fight_url'],
+                    'weight_class': c['weight_class'] or d.get('weight_class'),
+                    # espn_competition_id is deliberately kept: if the swap is only a
+                    # name correction (Duclos → Letho-Duclos) it's still right, and if
+                    # ESPN re-created the comp, the old id vanishes from the scoreboard and
+                    # Phase 5 / poll-live-fights re-link by name. Clearing it mid-event
+                    # (--live doesn't run Phase 5) would only lose tracking.
+                }).eq("id", d['id']).eq("status", "upcoming").execute()
+                stats_summary["updated_fights"] += 1
+            orphans.remove(d)
+            new_bouts.remove(c)
 
-            print(f"⚔️  Upcoming Fight: {standardized_bout}")
+        # 3. New bouts
+        for c in new_bouts:
+            print(f"⚔️  Upcoming Fight: {c['bout']}")
+            if not dry_run:
+                supabase_db.table("fights").insert({
+                    'event_name': event['event_name'],
+                    'bout': c['bout'],
+                    'fight_url': c['fight_url'],
+                    'status': 'upcoming',
+                    'weight_class': c['weight_class'],
+                }).execute()
+                stats_summary["new_fights"] += 1
 
-            raw_wc = cols[6].get_text(strip=True) if len(cols) > 6 else None
-
-            supabase_db.table("fights").insert({
-                'event_name': event['event_name'],
-                'bout': standardized_bout,
-                'fight_url': fight_url,
-                'status': 'upcoming',
-                'weight_class': raw_wc or None,
-            }).execute()
-            stats_summary["new_fights"] += 1
+        # 4. Bouts no longer on the card
+        if not orphans:
+            continue
+        limit = min(MAX_CARD_REMOVALS, max(1, int(len(db_rows) * MAX_CARD_REMOVAL_FRACTION)))
+        if len(orphans) > limit:
+            print(f"   ⚠️  {len(orphans)} bouts missing from the ufcstats card (limit {limit}) — "
+                  f"NOT deleting, check manually: {[d['bout'] for d in orphans]}")
+            continue
+        for d in orphans:
+            print(f"🚫 Removing Bout No Longer On Card: {d['bout']}")
+            if not dry_run:
+                # Same as Phase 2's auto-delete: votes go, predictions survive via
+                # ON DELETE SET NULL and show as void ("bout cancelled").
+                supabase_db.table("user_votes").delete().eq("fight_id", d['id']).execute()
+                supabase_db.table("fights").delete().eq("id", d['id'])\
+                    .eq("status", "upcoming").is_("fight_started_at", "null").execute()
 
 
 # --- 5. UPDATED: MAIN SCRAPERS ---
@@ -1023,16 +1113,30 @@ if __name__ == "__main__":
                         help="Live-event mode: Phases 2-4 only, guarded by start_time check")
     parser.add_argument("--post-event", action="store_true",
                         help="Post-event mode: Phases 0/0.5/1/5/6, window start_time+5h to +48h")
+    parser.add_argument("--upcoming", action="store_true",
+                        help="Upcoming-card mode: Phases 0/0.5/5 — keeps the next card in sync "
+                             "with ufcstats (adds, swaps, removes cancelled bouts)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="With --upcoming: print the Phase 0.5 card changes without writing")
     args = parser.parse_args()
 
     start_time = time.time()
 
-    if args.live:
+    if args.upcoming:
+        if args.dry_run:
+            sync_upcoming_fights(dry_run=True)
+        else:
+            sync_upcoming_events()
+            sync_upcoming_fights()
+            sync_event_times()
+    elif args.live:
         in_window, event_name, detail = is_live_window()
         if not in_window:
             print(f"⏸  Live mode: skipping — {detail}")
             sys.exit(0)
         print(f"⚡ Live mode active — {detail}")
+        # Same-day scratches/swaps: reconcile the not-yet-started bouts first
+        sync_upcoming_fights()
         sync_fights()
         sync_meta(event_name=event_name)
         sync_round_stats()

@@ -40,13 +40,16 @@ Single canonical pipeline. Run after each UFC event to update the DB.
 python "master file for data update.py"              # Full pipeline (manual / day-of)
 python "master file for data update.py" --live       # Live-event mode: Phases 2-4 only (see below)
 python "master file for data update.py" --post-event # Post-event mode: Phases 0/0.5/1/5/6 (see below)
+python "master file for data update.py" --upcoming   # Upcoming-card mode: Phases 0/0.5/5 (see below)
+python "master file for data update.py" --upcoming --dry-run   # Print Phase 0.5 card changes, write nothing
 ```
 
 ### Phases
 
 | Phase | What it does |
 |---|---|
-| **0** | Upcoming events & fights |
+| **0** | Upcoming events (next event only, keyed on `event_url`) |
+| **0.5** | Upcoming card **reconcile** for the next event — adds, swaps in place, removes cancelled bouts (see below) |
 | **1** | Completed events — consecutive-skip counter `STOP_AFTER=5` handles gaps |
 | **2** | Completed fights — includes auto-delete guard (see below) |
 | **3** | Fight metadata & winners — `sync_meta` scans ALL completed fights unless scoped by `event_name`. After the insert loop, calls `rescrape_null_winner_decisions()` to re-check any `winner IS NULL AND method ILIKE 'Decision%'` rows; updates only when the parse now returns a winner (real draws stay untouched). |
@@ -66,6 +69,13 @@ As of ~2026-05-30 ufcstats.com serves a **self-hosted SHA-256 JavaScript proof-o
 3. Solve: smallest `n` where `sha256(f"{nonce}:{n}").hexdigest()[:D] == "0"*D` (difficulty 2 ≈ 256 hashes — instant; iteration-capped at 50M as a runaway guard).
 4. `POST /__c` with form body `nonce=<nonce>&n=<n>` → `204` sets clearance cookie `_fmc` (Max-Age ~7 days).
 5. Retry the GET. The cookie is cached on the session, so only the **first** challenged request per run pays the solve cost.
+
+**2026-12-05 site move (fixed `b86aae8`):** ufcstats moved behind AWS ELB + gunicorn at **`https://www.ufcstats.com`**. Three things broke at once, all silently (no crash, just no data):
+1. `http://ufcstats.com` → 301 → `https://ufcstats.com` → 301 → `https://www.ufcstats.com`. The solver POSTed to the hard-coded http origin; `requests` turns a POST into a GET on 301, so the solution never landed. `_fmc` is now also `Secure` + host-only. **Fix:** POST to the post-redirect origin (`urlparse(res.url)`). Difficulty now appears as `target="00"` instead of `new Array(D+1).join('0')` — both parsed.
+2. **Links are relative** (`/fighter-details/...`). Every stored `event_url`/`fight_url` is `http://ufcstats.com/<path>`, so raw hrefs would miss every existence check (Phase 1 would re-insert all events). **`canon_ufcstats_url(href)`** maps any href back to that form — use it at every href read. Keep fetching with the stored http URLs; redirects are followed on GET.
+3. **Per-round stats tables restructured:** each round is now its own header `<tbody>` (`<tr><th>Round N</th></tr>`) followed by a data `<tbody>`, instead of `<thead>Round N</thead><tr>` pairs inside one `<tbody>`. Phase 4 found the tables but parsed 0 rows. **`_iter_round_rows(table)`** walks all rows and reads N from the header — handles both layouts.
+
+Also: today's event now appears at the top of the *completed* events list on event day (no `img` marker), so don't assume row 0 of that page is finished.
 
 If the challenge can't be parsed (layout changed), `fetch_ufcstats` returns the challenge response unchanged and the caller's existing None/empty guard handles it. **Both `find('table', class_='b-statistics__table-events')` sites (Phase 0, Phase 1) now None-guard → skip+warn** instead of crashing, so a future challenge-structure change degrades gracefully rather than taking down Phases 1–4.
 
@@ -146,6 +156,18 @@ Exits non-zero on failure so the Actions run goes red and emails, and prints a r
 **The last-name fallback is deliberately loose** — any two fighters sharing a surname match (Charles/Donte Johnson, Ty/Juliana Miller, Levi/Gregory Rodrigues all collide). That is safe only because `_bout_matches()` requires **both** fighters to match before a bout is linked. Never use `_names_match` alone to identify a fighter.
 
 `_strip_suffix` drops a trailing `jr/sr/ii/iii/iv` (added 2026-09-05). Sources disagree on these: ufcstats had "Sean King III" on Noche UFC where ESPN said "Sean King", and the last-name fallback couldn't rescue it because it landed on the suffix token `iii`, which also fails its `len > 3` test — leaving that fight with no `espn_competition_id` and therefore no live status.
+
+### `--upcoming` Mode + Phase 0.5 Card Reconcile (GitHub Actions automated)
+
+`.github/workflows/upcoming-card-sync.yml` runs `--upcoming` (Phases 0 → 0.5 → 5) at **:40 on odd hours**, offset from post-event (:00 even hours) and live (:00/:25/:50) because all three run Phase 0.5 and overlapping runs could double-insert a new bout. Before this (2026-12-05), Phases 0/0.5 only ran in `--post-event` mode — right after the *previous* event — so fight-week changes never reached the DB and Phase 0.5 only ever added bouts. Phase 0.5 also runs at the start of every `--live` cycle to catch same-day scratches.
+
+`sync_upcoming_fights(dry_run=False)` reconciles the **next** event (`event_date >= today UTC`) against its ufcstats page:
+1. **Match** each scraped bout to a DB row: exact string, then `_bout_matches` (both fighters, alias-aware, either order).
+2. **Swap in place** — an unmatched scraped bout sharing **exactly one** fighter with **exactly one** unmatched DB row (and no other scraped bout claims that row) rewrites the row's `bout`/`fight_url`/`weight_class`. Mirrors `poll-live-fights` swap-resolution, so the two can't fight. `espn_competition_id` is **kept** (Phase 5 / poller re-link by name; clearing it mid-event loses tracking because `--live` doesn't run Phase 5). Uses `_names_match_strict` — no bare last-name fallback, so Gabriel/Mairon Santos can't be mistaken for a swap. Also catches name corrections (Duclos → Letho-Duclos), which otherwise make Phase 2 insert a duplicate completed row.
+3. **Insert** remaining scraped bouts.
+4. **Delete** remaining DB rows no longer on the card — `user_votes` first, predictions survive via ON DELETE SET NULL (same as Phase 2).
+
+**Guards:** only rows with `status='upcoming'` and no `fight_started_at`/`fight_ended_at` are ever changed (re-checked in the delete's WHERE); event with `ended_at` set → skipped (Phase 2's auto-delete owns it); scrape failure/empty card → `None` → **no writes at all**; deletions capped at `min(MAX_CARD_REMOVALS=4, max(1, 34% of the card))` — over the cap it logs the list and deletes nothing.
 
 ### Phase 0.5 Duplicate Detection
 

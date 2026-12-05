@@ -1,7 +1,19 @@
 # UFC Web App — Project Plan
-Last updated: 2026-10-26 (sectioned /code-review of `main` — ~80 unverified findings logged as a to-do. Earlier same day: CI outage fixed, UFC 333 + Moicano vs Nolan backfilled, mmadecisions rematch skip fixed; scrapers + CI moved to Python 3.12; dateutil 2.9; judge_scores_coverage per-fight rewrite deployed.)
+Last updated: 2026-12-05 (ufcstats site move broke all scrapers → fixed + pushed `b86aae8`; Phase 0.5 rewritten as a card reconcile + new `--upcoming` mode and 2-hourly workflow — uncommitted, awaiting approval. Today's card (Adesanya vs Kopylov) fixed by hand-run of `--upcoming`.)
 Next session: **Code review to-do** — `memory/audits/2026-10-26-code-review/TODO.md`, starting with G1 security (S5-5 `record-fight-status` authz → S6b-1 PUBLIC grant → S1-1 sign-out state leak), then G2. S4-3 pairs with **S-P2-21** (fmd PK + UNIQUE), and S6b-1 overlaps with **S-P2-20** (grants sweep), so do those Phase C leftovers alongside. Verify each premise before fixing. Predictions public launch = `predictionsEnabled` → `!!session`, whenever Bastian decides.
 Last refreshed: 2026-05-16
+
+---
+
+## ufcstats site move + automated card reconcile — 2026-12-05 (`main`)
+
+**Checkpoint**
+- **Goal:** today's replaced main event (Adesanya vs Magomedov → Kopylov) still showed the old bout. Fix it, fix the scraper, and make card changes (new bouts, swaps, cancellations) sync automatically.
+- **Constraints:** event day — the poller and live scraper are running against the same rows. Only never-started `upcoming` rows may be touched. Push only with approval.
+- **Progress:** [x] Root cause: ufcstats moved to `https://www.ufcstats.com` → PoW POST 301'd into a GET (no cookie) → every ufcstats fetch silently failed; Phase 0.5 was also add-only and only ran post-event. [x] Fix: POST to the post-redirect origin + `target="00"` difficulty; `canon_ufcstats_url()` for the now-relative hrefs; `_iter_round_rows()` for the restructured round tables. Read-only diff vs DB on Prochazka vs Stirling: Phases 1–4, 12 fights / 64 round rows / 0 diffs. **Pushed `b86aae8`** (approved). [x] Poller swap-resolution rewrote the main event row at 15:00Z as designed. [x] Phase 0.5 rewritten as a reconcile (match → swap in place → insert → delete, with guards); new `--upcoming` (+ `--dry-run`) mode; Phase 0.5 also added to `--live`; new `.github/workflows/upcoming-card-sync.yml` (:40 odd hours). Synthetic edge-case tests pass. [x] Ran `--upcoming` on today's card: Spivac vs Pinto removed (0 votes/predictions), Riley vs G. Santos / Rebecki vs Brener / Daniyalbekov vs Bryczek added + ESPN-linked, Duclos → Letho-Duclos; card positions 1–14. Re-dry-run = no changes. [x] Docs: context/scrapers.md, LESSONS.md. [ ] Commit + push reconcile/workflow (awaiting approval). [ ] Confirm first GitHub `--live` run on `b86aae8` pulls results tonight.
+- **Decisions:** swap = update in place (Bastian, matches the poller); `espn_competition_id` kept on swap (clearing it mid-event loses tracking); removal cap `min(4, max(1, 34% of card))`; strict single-fighter names for swaps (no last-name fallback).
+- **Known:** `ufc_events.event_name` still "Adesanya vs Magomedov" (Phase 0 keys on `event_url`, never renames; fights are keyed on the name — rename is a separate, careful job). Sterling vs Vallejos (2026-11-21) is PARTIAL (R3 missing) — next Phase 4 run fills it.
+- **NextSteps:** approve + push the reconcile commit; check tonight's live/post-event runs; then back to the code-review to-do.
 
 ---
 

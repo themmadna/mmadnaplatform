@@ -1,0 +1,39 @@
+name: Upcoming Card Sync
+
+# Keeps the next event's card in sync with ufcstats between events: adds new bouts,
+# rewrites opponent swaps in place, removes bouts that left the card (never-started
+# only), then Phase 5 links ESPN ids / card positions / start time.
+# Before this, Phases 0/0.5 only ran in --post-event mode (right after the PREVIOUS
+# event), so fight-week changes never reached the DB.
+#
+# Odd hours at :40 — never overlaps post-event (:00 even hours) or live (:00/:25/:50),
+# since all three run Phase 0.5 and concurrent runs could double-insert a new bout.
+
+on:
+  schedule:
+    - cron: '40 1-23/2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: upcoming-card-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-upcoming-card:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run upcoming-card sync
+        env:
+          REACT_APP_SUPABASE_URL: ${{ secrets.REACT_APP_SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python "master file for data update.py" --upcoming
