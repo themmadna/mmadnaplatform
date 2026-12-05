@@ -34,6 +34,12 @@ STALE_AFTER_DAYS = 14
 # Only look back this far for half-scraped cards — older gaps are historical data
 # quality, not a live pipeline failure, and shouldn't fail the build every run.
 COMPLETENESS_WINDOW_DAYS = 30
+# Expiry of the GitHub fine-grained PAT that Supabase pg_cron uses to trigger the scraper
+# workflows (supabase/deploy_workflow_dispatch_crons.py). When it expires, the dispatches
+# fail silently and scraping falls back to GitHub's unreliable `schedule:` triggers.
+# Not a secret. On rotation: new token in .env → rerun the deploy script → update this.
+DISPATCH_TOKEN_EXPIRES = date(2027, 12, 5)
+DISPATCH_TOKEN_WARN_DAYS = 21
 
 load_dotenv(dotenv_path=Path(__file__).parent.parent / '.env')
 url = os.environ.get("REACT_APP_SUPABASE_URL")
@@ -112,6 +118,18 @@ if incomplete:
 else:
     print(f"   ✅ COMPLETE   all past events since {cutoff} fully scraped")
 
+# --- 3. dispatch token expiry ----------------------------------------------------
+days_left = (DISPATCH_TOKEN_EXPIRES - today).days
+line = f"GitHub dispatch token expires {DISPATCH_TOKEN_EXPIRES} ({days_left}d)"
+if days_left <= DISPATCH_TOKEN_WARN_DAYS:
+    failures.append(f"{line} — rotate it: fine-grained PAT (themmadna, mmadnaplatform, "
+                    f"Actions RW) → .env GITHUB_DISPATCH_TOKEN → "
+                    f"python supabase/deploy_workflow_dispatch_crons.py --test → "
+                    f"update DISPATCH_TOKEN_EXPIRES")
+    print(f"   ❌ TOKEN      {line}")
+else:
+    print(f"   ✅ TOKEN      {line}")
+
 # --- verdict --------------------------------------------------------------------
 print()
 if failures:
@@ -127,6 +145,8 @@ if failures:
     print("  3. Runs failing in setup, not scraping (~10s runs) — e.g. the runner image dropped")
     print("     the workflows' Python version. `gh run list` then `gh run view <id> --log-failed`.")
     print("  4. Supabase key rotated / secrets stale.")
+    print("  5. pg_cron dispatch failing (expired/revoked GitHub token) — runs show only")
+    print("     event=schedule, not workflow_dispatch. Check net._http_response for non-204s.")
     sys.exit(1)
 
 print("✅ Data pipeline looks healthy.")

@@ -90,7 +90,7 @@ Runs only Phases 2, 3, 4. Self-guarding via `is_live_window()`:
 3. Checks `now >= start_time + 20 min` (UTC)
 4. Checks that at least one fight still has `fight_ended_at IS NULL` (upper bound — natural stop)
 
-**Triggered automatically** via `.github/workflows/live-event-scraper.yml` on a `*/25 * * * *` cron. On non-event days exits after one DB query. Stop condition is natural: once all fights have `fight_ended_at` set, the function returns False and the run exits cleanly.
+**Triggered automatically** every 25 min by pg_cron → `workflow_dispatch` (see "Workflow triggering" below), with `.github/workflows/live-event-scraper.yml`'s own `*/25 * * * *` schedule as backup. On non-event days exits after one DB query. Stop condition is natural: once all fights have `fight_ended_at` set, the function returns False and the run exits cleanly.
 
 **Phase 3 scoping in `--live` mode:** `sync_meta(event_name=...)` limits the scan to today's event fights only, avoiding a full-history N+1 query scan. Full pipeline calls `sync_meta()` with no argument — unchanged behaviour.
 
@@ -159,7 +159,7 @@ Exits non-zero on failure so the Actions run goes red and emails, and prints a r
 
 ### `--upcoming` Mode + Phase 0.5 Card Reconcile (GitHub Actions automated)
 
-`.github/workflows/upcoming-card-sync.yml` runs `--upcoming` (Phases 0 → 0.5 → 5) at **:40 on odd hours**, offset from post-event (:00 even hours) and live (:00/:25/:50) because all three run Phase 0.5 and overlapping runs could double-insert a new bout. Before this (2026-12-05), Phases 0/0.5 only ran in `--post-event` mode — right after the *previous* event — so fight-week changes never reached the DB and Phase 0.5 only ever added bouts. Phase 0.5 also runs at the start of every `--live` cycle to catch same-day scratches.
+`.github/workflows/upcoming-card-sync.yml` runs `--upcoming` (Phases 0 → 0.5 → 5) at **:40 on odd hours**. Live, post-event and card sync all run Phase 0.5, so all three workflows share **one concurrency group (`ufc-scrapers`)** — overlapping runs would double-insert a new bout. Queued runs wait; a newer pending run replaces an older pending one (harmless — every run is idempotent). Before this (2026-12-05), Phases 0/0.5 only ran in `--post-event` mode — right after the *previous* event — so fight-week changes never reached the DB and Phase 0.5 only ever added bouts. Phase 0.5 also runs at the start of every `--live` cycle to catch same-day scratches.
 
 `sync_upcoming_fights(dry_run=False)` reconciles the **next** event (`event_date >= today UTC`) against its ufcstats page:
 1. **Match** each scraped bout to a DB row: exact string, then `_bout_matches` (both fighters, alias-aware, either order).
@@ -168,6 +168,22 @@ Exits non-zero on failure so the Actions run goes red and emails, and prints a r
 4. **Delete** remaining DB rows no longer on the card — `user_votes` first, predictions survive via ON DELETE SET NULL (same as Phase 2).
 
 **Guards:** only rows with `status='upcoming'` and no `fight_started_at`/`fight_ended_at` are ever changed (re-checked in the delete's WHERE); event with `ended_at` set → skipped (Phase 2's auto-delete owns it); scrape failure/empty card → `None` → **no writes at all**; deletions capped at `min(MAX_CARD_REMOVALS=4, max(1, 34% of the card))` — over the cap it logs the list and deletes nothing.
+
+### Workflow triggering — Supabase pg_cron → GitHub `workflow_dispatch`
+
+GitHub's `schedule:` triggers are best-effort and get dropped under load: on 2026-12-05 (event day) the `*/25` live scraper went 6h without a run mid-card, and the 2-hourly post-event run fired every 6–9h. So **pg_cron triggers the three scraper workflows** via GitHub's `workflow_dispatch` API, on the same cadence as their `schedule:` blocks (kept as backup):
+
+| pg_cron job | Schedule (UTC) | Workflow |
+|---|---|---|
+| `dispatch-live-event-scraper` | `*/25 * * * *` | `live-event-scraper.yml` |
+| `dispatch-post-event-scraper` | `0 */2 * * *` | `post-event-scraper.yml` |
+| `dispatch-upcoming-card-sync` | `40 1-23/2 * * *` | `upcoming-card-sync.yml` |
+
+Deploy / redeploy: `python supabase/deploy_workflow_dispatch_crons.py --test` (`--test` fires one live dispatch through pg_net and asserts GitHub's 204). Each job is an inline `net.http_post` that reads the token from **Vault** (`vault.decrypted_secrets` name `github_dispatch_token`) at run time — the token is never in `cron.job.command`, and no SQL function exists for PostgREST to expose.
+
+**Token:** GitHub fine-grained PAT, resource owner `themmadna`, repo `mmadnaplatform` only, **Actions: Read and write** (+ auto Metadata: read). Lives in `.env` as `GITHUB_DISPATCH_TOKEN` (+ `GITHUB_DISPATCH_TOKEN_EXPIRES`). The `gh` CLI token on Bastian's machine can't dispatch (403 "Must have admin rights"). **Expires 2027-12-05** — `DISPATCH_TOKEN_EXPIRES` in `check_data_freshness.py` fails the Monday check from 21 days out. Rotation: new PAT → `.env` → rerun the deploy script with `--test` → update the constant.
+
+**Debugging:** runs listed with `event=workflow_dispatch` = pg_cron path working; only `event=schedule` = dispatch broken. `SELECT status_code, content, created FROM net._http_response ORDER BY created DESC` (kept ~6h) shows GitHub's answer — 204 ok, 401/403 = token expired/revoked/wrong scope. Workflows still need the keepalive (a 60-day-inactivity-disabled workflow can't be dispatched either).
 
 ### Phase 0.5 Duplicate Detection
 

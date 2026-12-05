@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: upcoming-card-sync
+  group: ufc-scrapers  # shared: live, post-event + card sync all run Phase 0.5 — never concurrently
   cancel-in-progress: false
 
 jobs:
